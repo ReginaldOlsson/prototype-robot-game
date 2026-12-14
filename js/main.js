@@ -137,7 +137,7 @@ const DEFAULT_SLOTS = {
 
 const ROLE_DESC = {
   h1: 'Assault Humanoid · 100 HP · 10 MuJoCo IK Clips · 0–450V 8-Stage Gauss Carbine',
-  g1: 'Skirmisher Humanoid · 90 HP · Fast Agility · Rapid 4-Stage Gauss PDW',
+  g1: 'Skirmisher Humanoid · 90 HP · Small Profile · Rapid 4-Stage Gauss PDW',
   rover: 'Starship 6WD Delivery Robot · 150 HP · Twin Flank 8-Stage Gauss Pods',
 };
 

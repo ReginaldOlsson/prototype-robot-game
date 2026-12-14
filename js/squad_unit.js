@@ -24,9 +24,10 @@ const ROLE_CONFIG = {
     eyeCrouch: 1.22,
     radius: 0.36,
     height: 1.82,
-    walkSpeed: 3.3,
-    sprintSpeed: 5.7,
-    crouchSpeed: 2.1,
+    // Kept within ~2x of the MuJoCo clip speeds (LOCOMOTION below) so planted feet don't skate.
+    walkSpeed: 2.0,
+    sprintSpeed: 3.8,
+    crouchSpeed: 1.2,
     canJump: true,
     canCrouch: true,
     minPitch: -1.22,
@@ -44,9 +45,10 @@ const ROLE_CONFIG = {
     eyeCrouch: 0.96,
     radius: 0.32,
     height: 1.36,
-    walkSpeed: 3.85,
-    sprintSpeed: 6.45,
-    crouchSpeed: 2.45,
+    // G1 only has a 0.89 m/s walk clip; a faster G1 needs a run clip from tools/g1_mujoco_ik.py.
+    walkSpeed: 1.6,
+    sprintSpeed: 2.4,
+    crouchSpeed: 1.0,
     canJump: true,
     canCrouch: true,
     minPitch: -1.22,
@@ -76,6 +78,57 @@ const ROLE_CONFIG = {
     tagHeight: 1.15,
   },
 };
+
+// In-place MuJoCo locomotion clips: the ground speed (m/s) and direction each one was solved at,
+// measured from the planted foot in the shipped GLBs. angle: 0 = forward, +PI/2 = right.
+// Playback rate = actual speed / clip speed, so feet stay planted at any speed.
+const LOCOMOTION = {
+  h1: {
+    walk: [
+      { name: 'Walk_Aim', angle: 0, speed: 1.146 },
+      { name: 'Walk_Diag_FR', angle: 0.559, speed: 1.082 },
+      { name: 'Walk_Diag_FL', angle: -0.559, speed: 1.082 },
+      { name: 'Strafe_Walk_Right', angle: Math.PI / 2, speed: 0.945 },
+      { name: 'Strafe_Walk_Left', angle: -Math.PI / 2, speed: 0.945 },
+    ],
+    run: [
+      { name: 'Run_Tactical', angle: 0, speed: 2.837 },
+      { name: 'Run_Diag_FR', angle: 0.543, speed: 1.754 },
+      { name: 'Run_Diag_FL', angle: -0.543, speed: 1.754 },
+    ],
+    crouch: [{ name: 'Crouch_Stealth', angle: 0, speed: 0.648 }],
+    runAbove: 2.4, // switch walk -> run clips above this speed (with +-0.2 hysteresis)
+    idle: 'Aim_Sweep_Recoil',
+    idleScale: 0.25,
+    turnLeft: 'Turn_Left_Pivot',
+    turnRight: 'Turn_Right_Pivot',
+    feet: ['left_ankle_link', 'right_ankle_link'],
+  },
+  g1: {
+    walk: [{ name: 'G1_Patrol_Walk', angle: 0, speed: 0.894 }],
+    run: [],
+    crouch: null,
+    runAbove: Infinity,
+    idle: 'G1_Combat_Aim',
+    idleScale: 0.85,
+    feet: ['left_ankle_roll_link', 'right_ankle_roll_link'],
+  },
+};
+const IDLE_SPEED = 0.12; // below this the robot is standing, not stepping
+const FOOT_CONTACTS = new Map(); // role -> { clipName: { down: [t], up: [t] } }, shared by all units of a role
+
+// DELY-G2 skid-steer geometry (from the Wheel_L_* / Wheel_R_* nodes in dely_g2_rover.glb)
+const ROVER_WHEEL_RADIUS = 0.112;
+const ROVER_HALF_TRACK = 0.236;
+const ROVER_TURN_RATE = 1.9; // rad/s hull turn on A/D
+
+// Keep only the part of a velocity component that actually happened after collision:
+// pushing into a wall leaves 0, never a phantom speed that keeps the legs walking.
+function clampToActual(v, actual) {
+  if (v > 0) return Math.max(0, Math.min(v, actual));
+  if (v < 0) return Math.min(0, Math.max(v, actual));
+  return 0;
+}
 
 function makeCallsignSprite(text, teamColorHex) {
   const c = document.createElement('canvas');
@@ -153,23 +206,37 @@ export class SquadUnit {
     this.grounded = true;
     this.landingTimer = 0.0;
     this.isRunningJump = false;
-    this.strafeDir = 0;
     this.prevYaw = this.yaw;
     this.turnDir = 0;
     this.turnHoldTimer = 0.0;
     this.recoilPitch = 0.0;
     this.recoilKick = 0.0;
-    this.stepAccum = 0.0;
-    this.wheelAngle = 0.0;
     this.fallProgress = 0.0;
     this.stanceLabel = 'READY';
+
+    // Locomotion animation state (driven by actual motion, see _animateLocomotion)
+    this.locoClip = null;
+    this.locoDir = 1;
+    this.locoRunning = false;
+    this.modelYawOffset = 0; // body turned toward travel direction when no clip covers it
+    this.stepPrevT = null;
+    this.stepPrevClip = null;
+
+    // DELY-G2 drive state
+    this.driveSpeed = 0; // signed speed along the hull axis (no side-slip)
+    this.wheelAngleL = 0;
+    this.wheelAngleR = 0;
+    this.botSpeed = 0;
 
     // Remote interpolation targets
     this.netTargetPos = this.position.clone();
     this.netTargetYaw = this.yaw;
     this.netAnim = null;
     this.netAnimTime = 0;
-    this.netWheelAngle = 0;
+    this.netTimeScale = 1;
+    this.netYawOffset = 0;
+    this.netWheelL = 0;
+    this.netWheelR = 0;
 
     // Root & 3D Open-Source Robot Model
     this.root = new THREE.Group();
@@ -207,12 +274,15 @@ export class SquadUnit {
     this.mixer = null;
     this.actions = {};
     this.activeActionName = null;
-    this.wheels = [];
+    this.wheelsL = [];
+    this.wheelsR = [];
     this.lasers = [];
 
     if (this.role === 'rover') {
       this.model.traverse((o) => {
-        if (o.name && o.name.startsWith('Wheel_') && o.name.endsWith('_Root')) this.wheels.push(o);
+        if (!o.name || !o.name.endsWith('_Root')) return;
+        if (o.name.startsWith('Wheel_L_')) this.wheelsL.push(o);
+        else if (o.name.startsWith('Wheel_R_')) this.wheelsR.push(o);
       });
       // Twin flank aiming lasers (team colored!)
       for (const sx of [-0.26, 0.26]) {
@@ -238,8 +308,8 @@ export class SquadUnit {
         }
         this.actions[clip.name] = act;
       }
-      const defClip = this.role === 'h1' ? 'Walk_Aim' : 'G1_Patrol_Walk';
-      this._playAction(defClip, 0.0, 0.0);
+      this._measureFootContacts();
+      this._playAction(LOCOMOTION[this.role].idle, 0.0, LOCOMOTION[this.role].idleScale);
     }
 
     // Localized Hitboxes (Crit Head/Visor + Main Body)
@@ -314,6 +384,11 @@ export class SquadUnit {
     this.overheated = false;
     this.alive = true;
     this.fallProgress = 0;
+    this.driveSpeed = 0;
+    this.botSpeed = 0;
+    this.locoClip = null;
+    this.modelYawOffset = 0;
+    this.netYawOffset = 0;
     this.model.rotation.set(0, -Math.PI / 2, 0);
     this.root.rotation.set(0, this.yaw + Math.PI, 0);
     this.root.position.copy(this.position);
@@ -358,6 +433,146 @@ export class SquadUnit {
     this.mixer.update(0.0);
   }
 
+  /**
+   * Samples each locomotion clip once per role to find when each foot touches down / lifts off,
+   * so footstep sounds land on the actual foot strike.
+   */
+  _measureFootContacts() {
+    const tbl = LOCOMOTION[this.role];
+    if (FOOT_CONTACTS.has(this.role)) {
+      this.footContacts = FOOT_CONTACTS.get(this.role);
+      return;
+    }
+    const feet = [];
+    this.model.traverse((o) => { if (o.isBone && tbl.feet.includes(o.name)) feet.push(o); });
+    const contacts = {};
+    if (feet.length === 2) {
+      const v = new THREE.Vector3();
+      const N = 72;
+      for (const c of [...tbl.walk, ...tbl.run, ...(tbl.crouch || [])]) {
+        const act = this.actions[c.name];
+        if (!act) continue;
+        this.mixer.stopAllAction();
+        act.reset().setEffectiveWeight(1.0).play();
+        const dur = act.getClip().duration;
+        const heights = [[], []];
+        for (let i = 0; i < N; i++) {
+          act.time = (dur * i) / N;
+          this.mixer.update(0.0);
+          for (let k = 0; k < 2; k++) heights[k].push(feet[k].getWorldPosition(v).y);
+        }
+        const down = [], up = [];
+        for (const h of heights) {
+          const floor = Math.min(...h) + 0.012;
+          const starts = [], ends = [];
+          for (let i = 0; i < N; i++) {
+            const was = h[(i + N - 1) % N] < floor, is = h[i] < floor;
+            if (is && !was) starts.push(i);
+            if (!is && was) ends.push(i);
+          }
+          // Keep real stance phases only: the ankle grazes the threshold for a frame or two at toe-off.
+          for (const s of starts) {
+            const e = ends.map((x) => (x > s ? x : x + N)).sort((a, b) => a - b)[0];
+            if (e === undefined || e - s < N * 0.12) continue;
+            down.push((dur * s) / N);
+            up.push((dur * (e % N)) / N);
+          }
+        }
+        contacts[c.name] = { down, up };
+      }
+      this.mixer.stopAllAction();
+    }
+    FOOT_CONTACTS.set(this.role, contacts);
+    this.footContacts = contacts;
+  }
+
+  /**
+   * Picks the locomotion clip and playback rate from how the robot is actually moving
+   * (local forward / right speed in m/s, after collision), not from which keys are held.
+   * Standing still against a wall therefore idles instead of walking in place, and the
+   * clip slows down with the robot when it stops.
+   */
+  _animateLocomotion(dt, fwdSpeed, rightSpeed) {
+    const tbl = LOCOMOTION[this.role];
+    const speed = Math.hypot(fwdSpeed, rightSpeed);
+    let targetOffset = 0;
+
+    if (speed < IDLE_SPEED) {
+      this.locoClip = null;
+      this.locoRunning = false;
+      if (tbl.turnLeft && this.turnDir > 0) {
+        this._playAction(tbl.turnLeft, 0.10, 1.25);
+        this.stanceLabel = 'TURN_LEFT_PIVOT';
+      } else if (tbl.turnRight && this.turnDir < 0) {
+        this._playAction(tbl.turnRight, 0.10, 1.25);
+        this.stanceLabel = 'TURN_RIGHT_PIVOT';
+      } else {
+        this._playAction(tbl.idle, 0.2, tbl.idleScale);
+        this.stanceLabel = this.crouched ? 'CROUCH_READY' : 'AIM_READY';
+      }
+    } else {
+      this.locoRunning = tbl.run.length > 0 && !this.crouched &&
+        speed > tbl.runAbove + (this.locoRunning ? -0.2 : 0.2);
+      const set = this.crouched && tbl.crouch ? tbl.crouch : this.locoRunning ? tbl.run : tbl.walk;
+      const heading = Math.atan2(rightSpeed, fwdSpeed);
+
+      // Nearest clip direction, played forward or in reverse; small bias keeps the current clip.
+      let best = null;
+      for (const c of set) {
+        for (const dir of [1, -1]) {
+          const diff = this._wrap(heading - (dir > 0 ? c.angle : c.angle + Math.PI));
+          const sticky = this.locoClip === c && this.locoDir === dir ? 0.18 : 0;
+          const reversePenalty = dir < 0 ? 0.05 : 0; // on a tie, prefer the clip authored for that direction
+          const cost = Math.abs(diff) - sticky + reversePenalty;
+          if (!best || cost < best.cost) best = { c, dir, diff, cost };
+        }
+      }
+      this.locoClip = best.c;
+      this.locoDir = best.dir;
+      // Turn the body by whatever angle the clip doesn't cover (e.g. G1 strafing, 45° vs 32° diagonals)
+      targetOffset = THREE.MathUtils.clamp(best.diff, -Math.PI / 2, Math.PI / 2);
+      this._playAction(best.c.name, 0.16, (best.dir * speed) / best.c.speed);
+      this.stanceLabel = `${best.c.name.toUpperCase()}${best.dir < 0 ? '_REV' : ''} ${speed.toFixed(1)}m/s`;
+    }
+
+    this.modelYawOffset = this._lerpAngle(this.modelYawOffset, targetOffset, 1 - Math.exp(-10 * dt));
+    this.model.rotation.y = -Math.PI / 2 - this.modelYawOffset;
+  }
+
+  // Plays a servo step when the active locomotion clip passes a foot touchdown.
+  _footstepTick() {
+    const c = this.locoClip;
+    const act = c ? this.actions[c.name] : null;
+    const marks = c && this.footContacts ? this.footContacts[c.name] : null;
+    if (!act || !marks) {
+      this.stepPrevT = null;
+      return;
+    }
+    const t = act.time;
+    const prev = this.stepPrevClip === c ? this.stepPrevT : null;
+    this.stepPrevT = t;
+    this.stepPrevClip = c;
+    if (prev === null || t === prev) return;
+    // Played in reverse, the clip's lift-offs are the touchdowns.
+    const fwd = act.timeScale >= 0;
+    const crossed = (m) => fwd
+      ? (t > prev ? m > prev && m <= t : m > prev || m <= t)
+      : (t < prev ? m < prev && m >= t : m < prev || m >= t);
+    if ((fwd ? marks.down : marks.up).some(crossed)) this.audio.playServoStep(this.sprinting, this.crouched);
+  }
+
+  // Skid-steer: each side's wheels roll at hull speed -/+ the turn contribution.
+  _spinWheels(dt, fwdSpeed, yawRate) {
+    this.wheelAngleL += ((fwdSpeed - yawRate * ROVER_HALF_TRACK) / ROVER_WHEEL_RADIUS) * dt;
+    this.wheelAngleR += ((fwdSpeed + yawRate * ROVER_HALF_TRACK) / ROVER_WHEEL_RADIUS) * dt;
+    this._applyWheelAngles();
+  }
+
+  _applyWheelAngles() {
+    for (const w of this.wheelsL) w.rotation.z = -this.wheelAngleL;
+    for (const w of this.wheelsR) w.rotation.z = -this.wheelAngleR;
+  }
+
   // --- LOCAL HUMAN PLAYER CONTROL ---
   updateLocal(dt, keys, camera, fpWeaponHolder, coilMats, muzzleLight, onFire) {
     if (!this.alive) {
@@ -372,9 +587,21 @@ export class SquadUnit {
 
     if (this.fireCooldown > 0) this.fireCooldown -= dt;
 
+    let fwdIn = 0, rightIn = 0;
+    if (keys['KeyW']) fwdIn += 1;
+    if (keys['KeyS']) fwdIn -= 1;
+    if (keys['KeyD']) rightIn += 1;
+    if (keys['KeyA']) rightIn -= 1;
+    const isRover = this.role === 'rover';
+
     // Keyboard turn support (ArrowLeft / ArrowRight)
     if (keys['ArrowLeft']) this.yaw += 2.25 * dt;
     if (keys['ArrowRight']) this.yaw -= 2.25 * dt;
+    // DELY-G2 is skid-steered: A/D turn the hull in place, it cannot move sideways.
+    if (isRover) {
+      this.yaw -= rightIn * ROVER_TURN_RATE * dt;
+      rightIn = 0;
+    }
 
     const yawRate = (this.yaw - this.prevYaw) / Math.max(dt, 0.001);
     this.prevYaw = this.yaw;
@@ -386,14 +613,12 @@ export class SquadUnit {
       if (this.turnHoldTimer <= 0) this.turnDir = 0;
     }
 
-    let fwdIn = 0, rightIn = 0;
-    if (keys['KeyW']) fwdIn += 1;
-    if (keys['KeyS']) fwdIn -= 1;
-    if (keys['KeyD']) rightIn += 1;
-    if (keys['KeyA']) rightIn -= 1;
     const moving = Math.hypot(fwdIn, rightIn) > 0.05;
 
-    this.sprinting = Boolean(keys['ShiftLeft'] || keys['ShiftRight']) && moving && !this.crouched && this.batteryWh > 12;
+    // Humanoids only sprint forward / forward-diagonal (no clip or real gait for sprinting backward
+    // or sideways); the rover can boost either way along its hull.
+    const sprintDirOk = isRover ? fwdIn !== 0 : fwdIn > 0;
+    this.sprinting = Boolean(keys['ShiftLeft'] || keys['ShiftRight']) && sprintDirOk && !this.crouched && this.batteryWh > 12;
     const isDiagonal = Math.abs(fwdIn) > 0.5 && Math.abs(rightIn) > 0.5;
     // Physically faithful Unitree H1 v1 locomotion speeds:
     // - Diagonal walk is natively omnidirectional (full walk speed, 0 deg torso heading)
@@ -406,20 +631,23 @@ export class SquadUnit {
     const moveDir = new THREE.Vector3().addScaledVector(fwd, fwdIn).addScaledVector(right, rightIn);
     if (moveDir.lengthSq() > 0.001) moveDir.normalize();
 
-    this.velocity.x = THREE.MathUtils.lerp(this.velocity.x, moveDir.x * speed, Math.min(1, dt * 11));
-    this.velocity.z = THREE.MathUtils.lerp(this.velocity.z, moveDir.z * speed, Math.min(1, dt * 11));
-
-    const isStrafe = Math.abs(rightIn) > 0.5 && Math.abs(fwdIn) < 0.5 && !this.crouched && !this.sprinting;
-    this.strafeDir = isStrafe ? Math.sign(rightIn) : 0;
-    this.diagFwd = isDiagonal ? Math.sign(fwdIn) : 0;
-    this.diagRight = isDiagonal ? Math.sign(rightIn) : 0;
+    const accel = 1 - Math.exp(-11 * dt); // frame-rate independent approach to target speed
+    if (isRover) {
+      // Wheels don't slide sideways: velocity always lies along the hull, even mid-turn.
+      this.driveSpeed += (fwdIn * speed - this.driveSpeed) * accel;
+      this.velocity.x = fwd.x * this.driveSpeed;
+      this.velocity.z = fwd.z * this.driveSpeed;
+    } else {
+      this.velocity.x += (moveDir.x * speed - this.velocity.x) * accel;
+      this.velocity.z += (moveDir.z * speed - this.velocity.z) * accel;
+    }
 
     // Jump (for H1 & G1 humanoids; DELY-G2 Rover stays planted on its 6 wheels!)
     const wasGrounded = this.grounded;
     if (this.cfg.canJump && keys['Space'] && this.grounded) {
       this.crouched = false;
       const hv = Math.hypot(this.velocity.x, this.velocity.z);
-      this.isRunningJump = this.sprinting || hv > 3.8;
+      this.isRunningJump = this.sprinting || hv > this.cfg.sprintSpeed * 0.8;
       this.velocity.y = this.isRunningJump ? 6.0 : 5.6;
       if (this.isRunningJump && moveDir.lengthSq() > 0.01) {
         this.velocity.x += moveDir.x * 1.4;
@@ -431,11 +659,20 @@ export class SquadUnit {
     }
     this.velocity.y -= 13.0 * dt;
 
+    const preX = this.position.x, preZ = this.position.z;
     this.position.x += this.velocity.x * dt;
     this.position.z += this.velocity.z * dt;
     this.position.y += this.velocity.y * dt;
 
     const floorY = resolveWorldCollision(this.position, this.cfg.radius, this.cfg.height, this.level.colliders);
+    // Velocity = what actually happened: walls cancel the blocked component (slide along them, no
+    // phantom speed), so the animation below stops when the robot stops.
+    const sdt = Math.max(dt, 1e-4);
+    this.velocity.x = clampToActual(this.velocity.x, (this.position.x - preX) / sdt);
+    this.velocity.z = clampToActual(this.velocity.z, (this.position.z - preZ) / sdt);
+    if (isRover) this.driveSpeed = this.velocity.x * fwd.x + this.velocity.z * fwd.z;
+    const fwdSpeed = this.velocity.x * fwd.x + this.velocity.z * fwd.z;
+    const rightSpeed = this.velocity.x * right.x + this.velocity.z * right.z;
     if (this.position.y <= floorY) {
       const impV = -this.velocity.y;
       this.position.y = floorY;
@@ -479,22 +716,15 @@ export class SquadUnit {
     this.coilHeat = Math.max(0, this.coilHeat - (this.overheated ? 24 : 18) * dt);
     if (this.overheated && this.coilHeat < 30) this.overheated = false;
 
-    // Recoil recovery & steps / wheel spin
+    // Recoil recovery & wheel spin (humanoid footsteps come from the animation, see _footstepTick)
     this.recoilPitch = THREE.MathUtils.lerp(this.recoilPitch, 0, Math.min(1, dt * 11));
     this.recoilKick = THREE.MathUtils.lerp(this.recoilKick, 0, Math.min(1, dt * 12));
-    const hSpeed = Math.hypot(this.velocity.x, this.velocity.z);
-    if (this.role === 'rover') {
-      const fwdDot = this.velocity.x * fwd.x + this.velocity.z * fwd.z;
-      this.wheelAngle += (fwdDot * dt) / 0.112 + Math.abs(yawRate) * dt * 0.9;
-      for (const w of this.wheels) w.rotation.z = -this.wheelAngle;
+    if (isRover) {
+      this._spinWheels(dt, this.driveSpeed, yawRate);
       for (const l of this.lasers) l.visible = true;
-      this.stanceLabel = this.sprinting ? 'ROVER_BOOST' : moving ? 'ROVER_6WD_DRIVE' : 'ROVER_TWIN_AIM';
-    } else if (this.grounded && hSpeed > 0.5) {
-      this.stepAccum += hSpeed * dt;
-      if (this.stepAccum >= (this.sprinting ? 1.85 : 1.3)) {
-        this.stepAccum = 0;
-        this.audio.playServoStep(this.sprinting, this.crouched);
-      }
+      const rolling = Math.abs(this.driveSpeed) > IDLE_SPEED;
+      this.stanceLabel = rolling ? `${this.sprinting ? 'ROVER_BOOST' : 'ROVER_6WD_DRIVE'} ${Math.abs(this.driveSpeed).toFixed(1)}m/s`
+        : this.turnDir !== 0 ? 'ROVER_SKID_TURN' : 'ROVER_TWIN_AIM';
     }
 
     // Update Body Transform & MuJoCo IK Animations
@@ -520,59 +750,22 @@ export class SquadUnit {
           this._scrubAction('Jump_Tactical', 0.86 + uL * 0.33);
           this.stanceLabel = 'JUMP_LAND_ABSORB';
         }
-      } else if (this.crouched) {
-        this._playAction('Crouch_Stealth', 0.14, moving ? 1.15 : 0.0);
-        this.stanceLabel = 'CROUCH_STEALTH';
-      } else if (this.sprinting && this.diagFwd > 0 && this.diagRight < 0 && this.actions['Run_Diag_FL']) {
-        this._playAction('Run_Diag_FL', 0.12, 1.12);
-        this.stanceLabel = 'RUN_DIAG_FL (1.8m/s)';
-      } else if (this.sprinting && this.diagFwd > 0 && this.diagRight > 0 && this.actions['Run_Diag_FR']) {
-        this._playAction('Run_Diag_FR', 0.12, 1.12);
-        this.stanceLabel = 'RUN_DIAG_FR (1.8m/s)';
-      } else if (this.sprinting) {
-        this._playAction('Run_Tactical', 0.12, 1.15);
-        this.stanceLabel = 'RUN_TACTICAL';
-      } else if (this.diagFwd > 0 && this.diagRight < 0 && this.actions['Walk_Diag_FL']) {
-        this._playAction('Walk_Diag_FL', 0.12, 1.12);
-        this.stanceLabel = 'WALK_DIAG_FL (OMNI)';
-      } else if (this.diagFwd > 0 && this.diagRight > 0 && this.actions['Walk_Diag_FR']) {
-        this._playAction('Walk_Diag_FR', 0.12, 1.12);
-        this.stanceLabel = 'WALK_DIAG_FR (OMNI)';
-      } else if (this.diagFwd < 0 && this.diagRight < 0 && this.actions['Walk_Diag_FR']) {
-        this._playAction('Walk_Diag_FR', 0.12, -1.05);
-        this.stanceLabel = 'WALK_DIAG_BL (OMNI)';
-      } else if (this.diagFwd < 0 && this.diagRight > 0 && this.actions['Walk_Diag_FL']) {
-        this._playAction('Walk_Diag_FL', 0.12, -1.05);
-        this.stanceLabel = 'WALK_DIAG_BR (OMNI)';
-      } else if (this.strafeDir < 0) {
-        this._playAction('Strafe_Walk_Left', 0.12, 1.15);
-        this.stanceLabel = 'STRAFE_WALK_LEFT';
-      } else if (this.strafeDir > 0) {
-        this._playAction('Strafe_Walk_Right', 0.12, 1.15);
-        this.stanceLabel = 'STRAFE_WALK_RIGHT';
-      } else if (moving) {
-        this._playAction('Walk_Aim', 0.14, fwdIn < 0 ? -1.05 : 1.1);
-        this.stanceLabel = fwdIn < 0 ? 'WALK_BACK' : 'WALK_AIM';
-      } else if (this.turnDir > 0) {
-        this._playAction('Turn_Left_Pivot', 0.10, 1.25);
-        this.stanceLabel = 'TURN_LEFT_PIVOT';
-      } else if (this.turnDir < 0) {
-        this._playAction('Turn_Right_Pivot', 0.10, 1.25);
-        this.stanceLabel = 'TURN_RIGHT_PIVOT';
       } else {
-        this._playAction('Aim_Sweep_Recoil', 0.18, 0.25);
-        this.stanceLabel = 'AIM_READY';
+        this._animateLocomotion(dt, fwdSpeed, rightSpeed);
       }
-      if (this.grounded && this.landingTimer <= 0) this.mixer.update(dt);
+      if (this.grounded && this.landingTimer <= 0) {
+        this.mixer.update(dt);
+        this._footstepTick();
+      } else {
+        this.locoClip = null;
+      }
     } else if (this.role === 'g1' && this.mixer) {
-      if (moving) {
-        this._playAction('G1_Patrol_Walk', 0.14, this.sprinting ? 1.65 : 1.15);
-        this.stanceLabel = this.sprinting ? 'G1_SPRINT' : 'G1_SKIRMISH_WALK';
-      } else {
-        this._playAction('G1_Combat_Aim', 0.16, 0.85);
-        this.stanceLabel = 'G1_AIM_READY';
+      // No G1 jump clip: hold the current pose in the air instead of walking on nothing.
+      if (this.grounded) {
+        this._animateLocomotion(dt, fwdSpeed, rightSpeed);
+        this.mixer.update(dt);
+        this._footstepTick();
       }
-      this.mixer.update(dt);
     }
 
     // Update Camera (1st-Person RealSense/Visor OR 3rd-Person Squad View)
@@ -666,7 +859,10 @@ export class SquadUnit {
       anim: this.activeActionName || '',
       animT: act ? +act.time.toFixed(3) : 0,
       scrub: act ? act.timeScale === 0 : false,
-      wa: +this.wheelAngle.toFixed(2),
+      ts: act ? +act.timeScale.toFixed(3) : 1, // playback rate (negative = reversed), so remote feet match too
+      yo: +this.modelYawOffset.toFixed(3),
+      wl: +this.wheelAngleL.toFixed(2),
+      wr: +this.wheelAngleR.toFixed(2),
     };
   }
 
@@ -678,7 +874,10 @@ export class SquadUnit {
     this.netAnim = msg.anim;
     this.netAnimTime = msg.animT || 0;
     this.netScrub = Boolean(msg.scrub);
-    this.netWheelAngle = msg.wa || 0;
+    this.netTimeScale = typeof msg.ts === 'number' ? msg.ts : 1;
+    this.netYawOffset = msg.yo || 0;
+    this.netWheelL = msg.wl || 0;
+    this.netWheelR = msg.wr || 0;
   }
 
   updateRemote(dt) {
@@ -693,15 +892,19 @@ export class SquadUnit {
     this.root.rotation.y = this.yaw + Math.PI;
 
     if (this.role === 'rover') {
-      this.wheelAngle = THREE.MathUtils.lerp(this.wheelAngle, this.netWheelAngle, Math.min(1, dt * 14));
-      for (const w of this.wheels) w.rotation.z = -this.wheelAngle;
+      const k = Math.min(1, dt * 14);
+      this.wheelAngleL = THREE.MathUtils.lerp(this.wheelAngleL, this.netWheelL, k);
+      this.wheelAngleR = THREE.MathUtils.lerp(this.wheelAngleR, this.netWheelR, k);
+      this._applyWheelAngles();
     } else if (this.mixer && this.netAnim && this.actions[this.netAnim]) {
       if (this.netScrub) {
         this._scrubAction(this.netAnim, this.netAnimTime);
       } else {
-        this._playAction(this.netAnim, 0.14, 1.0);
+        this._playAction(this.netAnim, 0.14, this.netTimeScale);
         this.mixer.update(dt);
       }
+      this.modelYawOffset = this._lerpAngle(this.modelYawOffset, this.netYawOffset, 1 - Math.exp(-14 * dt));
+      this.model.rotation.y = -Math.PI / 2 - this.modelYawOffset;
     }
   }
 
@@ -790,26 +993,32 @@ export class SquadUnit {
     const turnStep = Math.sign(this._wrap(desiredYaw - this.yaw)) * Math.min(Math.abs(this._wrap(desiredYaw - this.yaw)), 2.8 * dt);
     this.yaw = this._wrap(this.yaw + turnStep);
     this.root.rotation.y = this.yaw + Math.PI;
+    const sdt = Math.max(dt, 1e-4);
+    const yawRate = turnStep / sdt;
+    this.turnDir = Math.abs(yawRate) > 0.25 ? Math.sign(yawRate) : 0;
 
-    if (Math.abs(moveSpeed) > 0.05) {
-      this.position.x += -Math.sin(this.yaw) * moveSpeed * dt;
-      this.position.z += -Math.cos(this.yaw) * moveSpeed * dt;
+    // Accelerate toward the commanded speed like the player does, instead of snapping to it.
+    this.botSpeed += (moveSpeed - this.botSpeed) * (1 - Math.exp(-8 * dt));
+    const fx = -Math.sin(this.yaw), fz = -Math.cos(this.yaw);
+    let fwdSpeed = 0, rightSpeed = 0;
+    if (Math.abs(this.botSpeed) > 0.02) {
+      const px = this.position.x, pz = this.position.z;
+      this.position.x += fx * this.botSpeed * dt;
+      this.position.z += fz * this.botSpeed * dt;
       const fy = resolveWorldCollision(this.position, this.cfg.radius, this.cfg.height, this.level.colliders);
       this.position.y = fy;
+      // Animate what actually happened: a bot pushing into a wall stands still instead of walking in place.
+      const ax = (this.position.x - px) / sdt, az = (this.position.z - pz) / sdt;
+      fwdSpeed = ax * fx + az * fz;
+      rightSpeed = ax * -fz + az * fx;
+      this.botSpeed = clampToActual(this.botSpeed, fwdSpeed);
     }
     this.root.position.copy(this.position);
 
     if (this.role === 'rover') {
-      this.wheelAngle += (moveSpeed * dt) / 0.112 + Math.abs(turnStep) * 0.8;
-      for (const w of this.wheels) w.rotation.z = -this.wheelAngle;
+      this._spinWheels(dt, fwdSpeed, yawRate);
     } else if (this.mixer) {
-      const walkClip = this.role === 'h1' ? 'Walk_Aim' : 'G1_Patrol_Walk';
-      const aimClip = this.role === 'h1' ? 'Aim_Sweep_Recoil' : 'G1_Combat_Aim';
-      if (Math.abs(moveSpeed) > 0.15) {
-        this._playAction(walkClip, 0.16, 1.05);
-      } else {
-        this._playAction(aimClip, 0.16, 0.55);
-      }
+      this._animateLocomotion(dt, fwdSpeed, rightSpeed);
       this.mixer.update(dt);
     }
   }

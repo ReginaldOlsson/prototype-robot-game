@@ -93,9 +93,9 @@ Each team (`Alpha` and `Bravo`) has 3 slots:
 
 | Role | Unit | HP | Battery | Weapon & Firing Mode | Movement & Notes |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| **Assault** | **Unitree H1** | 100 | 864 Wh | **8-Stage Gauss Carbine** — hold `LMB` to charge (0–450V), release to fire high-damage slugs | Omnidirectional walk/sprint, crouch, jump, MuJoCo IK animation clips |
-| **Skirmisher** | **Unitree G1** | 90 | 650 Wh | **4-Stage Gauss PDW** — hold `LMB` for rapid automatic volleys | Fastest humanoid speed, smaller profile, crouch & jump |
-| **Armored UGV** | **DELY-G2 Rover** | 150 | 1200 Wh | **Twin Flank 8-Stage Gauss Pods** — hold `LMB` for alternating rapid shots | 6-wheel drive, highest HP & top speed, low profile (no jump/crouch, vertical aim clamped) |
+| **Assault** | **Unitree H1** | 100 | 864 Wh | **8-Stage Gauss Carbine** — hold `LMB` to charge (0–450V), release to fire high-damage slugs | Omnidirectional walk (2.0 m/s), forward sprint (3.8 m/s), crouch, jump, MuJoCo IK animation clips |
+| **Skirmisher** | **Unitree G1** | 90 | 650 Wh | **4-Stage Gauss PDW** — hold `LMB` for rapid automatic volleys | Smaller profile, crouch & jump (walk 1.6 / sprint 2.4 m/s; only has a walk clip, so it turns its body toward travel when strafing) |
+| **Armored UGV** | **DELY-G2 Rover** | 150 | 1200 Wh | **Twin Flank 8-Stage Gauss Pods** — hold `LMB` for alternating rapid shots | 6-wheel skid-steer (`A`/`D` turn the hull, no strafing), highest HP & top speed, low profile (no jump/crouch, vertical aim clamped) |
 
 ---
 
@@ -105,9 +105,9 @@ Each team (`Alpha` and `Bravo`) has 3 slots:
 
 | Input | Action |
 | :--- | :--- |
-| `W` `A` `S` `D` | Move / strafe |
+| `W` `A` `S` `D` | Move / strafe (DELY-G2 Rover: `W`/`S` drive, `A`/`D` turn) |
 | `Mouse` | Aim (Pointer Lock activates on deploy/click; hold `RMB` to drag-look if pointer lock is inactive) |
-| `Shift` | Sprint / Boost |
+| `Shift` | Sprint (humanoids: forward only) / Boost |
 | `Space` | Jump / Run-jump (H1 & G1 only) |
 | `C` | Toggle crouch (H1 & G1 only) |
 | `LMB` | Fire Gauss weapon (H1: hold to charge & release; G1 / Rover: hold to auto-fire) |

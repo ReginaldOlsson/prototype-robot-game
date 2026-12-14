@@ -148,11 +148,15 @@ Each team (`Alpha` and `Bravo`) has 3 slots:
 │   ├── h1_player.js        # Standalone H1 unit module (prototype reference)
 │   ├── g1_humanoid.js      # Standalone G1 unit module (prototype reference)
 │   └── dely_rover.js       # Standalone DELY-G2 unit module (prototype reference)
+├── tools/                  # Offline MuJoCo IK, Blender mechanical rigging & GLB optimization scripts
+│   └── README.md           # Per-script guide + MuJoCo IK & Blender rigging walkthrough
 └── vendor/                 # Vendored Three.js ES modules (no npm/CDN needed)
     ├── three.module.js
     ├── GLTFLoader.js
     └── BufferGeometryUtils.js
 ```
+
+> See [`tools/README.md`](tools/README.md) for documentation on every script in `tools/`, how the humanoid animations are solved in MuJoCo, and how the models are rigidly rigged and baked in Blender.
 
 ---
 
